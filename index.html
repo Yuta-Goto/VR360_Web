@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>卒業式 360度ライブ配信</title>
+    
+    <script src="https://aframe.io/releases/1.4.0/aframe.min.js"></script>
+    
+    <script src="https://cdn.jsdelivr.net/npm/@skyway-sdk/core/dist/skyway_core-latest.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@skyway-sdk/room/dist/skyway_room-latest.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@skyway-sdk/token/dist/skyway_token-latest.js"></script>
+
+    <style>
+        #start-screen {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background-color: rgba(0, 0, 0, 0.9);
+            display: flex; flex-direction: column; justify-content: center; align-items: center;
+            z-index: 9999; color: white; font-family: sans-serif;
+        }
+        button {
+            padding: 20px 40px; font-size: 24px; font-weight: bold;
+            background-color: #007bff; color: white; border: none; border-radius: 10px; cursor: pointer;
+        }
+        #status-text { margin-top: 20px; font-size: 18px; color: #aaa; }
+        /* 追記：黒板アート用のスタイル */
+        #blackboard-art {
+            max-width: 90%;      /* 画面の横幅の90%までに収める */
+            max-height: 40vh;    /* 画面の高さの40%までに収める（大きすぎ防止） */
+            object-fit: contain; /* 縦横比を崩さずに綺麗に表示 */
+            margin-bottom: 20px; /* 下の文字との間に少し余白を作る */
+            border-radius: 10px; /* お好みで角を少し丸くする */
+            box-shadow: 0 4px 15px rgba(0,0,0,0.5); /* 黒板に少し影をつけてリッチにする */
+        }
+    </style>
+</head>
+<body>
+
+    <div id="start-screen">
+        <img src="BlackBoard.png" alt="黒板アート" id="blackboard-art">
+        <h2>卒業式 ライブ配信</h2>
+        <input type="password" id="room-password" placeholder="合言葉を入力" style="padding: 10px; font-size: 20px; border-radius: 5px; border: none; margin-bottom: 10px; text-align: center;">
+        <button id="join-btn">入室して映像を見る</button>
+        <div id="status-text">待機中...</div>
+    </div>
+
+    <video id="remote-video" autoplay playsinline muted crossorigin="anonymous" style="display:none;"></video>
+    <audio id="remote-audio" autoplay></audio>
+
+    <a-scene loading-screen="enabled: false">
+        <a-videosphere src="#remote-video" rotation="0 -90 0"></a-videosphere>
+        <a-camera look-controls="reverseMouseDrag: true"></a-camera>
+    </a-scene>
+
+    <script>
+        // SkyWayの各種モジュールを展開
+        const { SkyWayContext, SkyWayRoom } = skyway_room;
+        const { SkyWayAuthToken, uuidV4, nowInSec } = skyway_token;
+
+        // ======================================================
+        // ★★★ ここにSkyWayの情報をペーストしてください ★★★
+        // ======================================================
+        const APP_ID = "212880ae-7a62-463f-b3a2-c51eb19be615";
+        const SECRET_KEY1 = "T4noQb+";
+        const SECRET_KEY2 = "fw/uf"
+        const SECRET_KEY3 = "JROgihVe"
+        const SECRET_KEY4 = "U3NY2KM1EIM6luW2Cus=";
+        const BASE_ROOM_NAME = "dokodemoHome"; // 例: "GraduationRoom"
+        // ======================================================
+
+        const joinBtn = document.getElementById('join-btn');
+        const statusText = document.getElementById('status-text');
+        const remoteVideo = document.getElementById('remote-video');
+        const startScreen = document.getElementById('start-screen');
+
+        const passwordInput = document.getElementById('room-password');
+
+        joinBtn.onclick = async () => {
+            const pass = passwordInput.value;
+            if (pass === "") {
+                alert("合言葉を入力してください");
+                return;
+            }
+            try {
+                joinBtn.disabled = true;
+                statusText.innerText = "トークンを生成中...";
+
+                const keyCode1 = pass.substring(0, 2);  
+                const keyCode2 = pass.substring(2,3);
+                const keyCode3 = pass.substring(3, 4); 
+
+                // 1. 動的トークン生成（いただいたコードをそのまま流用・24時間有効）
+                const token = new SkyWayAuthToken({
+                    jti: uuidV4(),
+                    iat: nowInSec(),
+                    exp: nowInSec() + 60 * 60 * 24,
+                    version: 3,
+                    scope: {
+                        appId: APP_ID,
+                        rooms: [{ name: "*", methods: ["create", "close", "updateMetadata"], member: { name: "*", methods: ["publish", "subscribe", "updateMetadata"] } }]
+                    }
+                }).encode(SECRET_KEY1 + keyCode1 + SECRET_KEY2 + keyCode2 + SECRET_KEY3 + keyCode3 + SECRET_KEY4);
+
+                statusText.innerText = "SkyWayに接続中...";
+                const context = await SkyWayContext.Create(token);
+
+                statusText.innerText = "ルームに入室中...";
+
+                const targetRoomName = BASE_ROOM_NAME;
+                // Unity側がP2PかSFUかに合わせてください（今回はサンプルの挙動から p2p と推測して設定しています）
+                const room = await SkyWayRoom.FindOrCreate(context, {
+                    type: 'p2p', // ★もしUnity側でSFUを使っている場合はここを 'sfu' に変更してください
+                    name: targetRoomName
+                });
+
+                const me = await room.join();
+                statusText.innerText = "入室完了！映像を受信中...";
+                console.log("入室成功. My ID:", me.id);
+
+                // --- 映像を受信してVideoタグに流し込む処理 ---
+                const subscribeAndAttach = async (publication) => {
+                    // 自分の配信（あれば）は無視
+                    if (publication.publisher.id === me.id) return;
+                    
+                    // 映像データのみを処理
+                    if (publication.contentType === 'video') {
+                        statusText.innerText = "映像を同期中...";
+                        const { stream } = await me.subscribe(publication.id);
+                        
+                        // Videoタグにストリームを紐付け
+                        stream.attach(remoteVideo);
+                        
+                        // 再生開始を待つ
+                        await remoteVideo.play();
+                        console.log("映像の再生に成功しました");
+
+                        // 映像が再生されたら、スタート画面を消して360度空間を見せる
+                        startScreen.style.display = 'none';
+                    }
+
+                    // ② 音声データが来た場合の処理（★ここを丸ごと追加！）
+                    if (publication.contentType === 'audio') {
+                        statusText.innerText = "音声を同期中...";
+                        const { stream } = await me.subscribe(publication.id);
+                        stream.attach(remoteAudio);
+                        await remoteAudio.play();
+                        console.log("音声の再生に成功しました");
+                    }
+                };
+
+                // 入室時にすでに配信されている映像があれば受信
+                room.publications.forEach(subscribeAndAttach);
+
+                // 入室後に誰かが映像を配信し始めたら受信
+                room.onStreamPublished.add((e) => subscribeAndAttach(e.publication));
+
+            } catch (error) {
+                console.error("エラー詳細:", error);
+                statusText.innerText = "エラーが発生しました: " + error.message;
+                statusText.style.color = "#ff4444";
+                joinBtn.disabled = false;
+            }
+        };
+    </script>
+</body>
+</html>
